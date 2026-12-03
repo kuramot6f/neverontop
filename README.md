@@ -16,6 +16,12 @@ The app you're currently using is never touched, so a floating window stays usab
 - **Allow to float**: a checklist of floating apps. Tick an app to let its windows float.
 - **Grant Accessibility…**: shown only if the permission is missing. Accessibility is needed to move windows of apps that refuse to hide.
 
+## Install
+
+Download `NeverOnTop.dmg` from [Releases](https://github.com/kuramot6f/neverontop/releases) and drag the app to Applications. Requires an Apple Silicon Mac with macOS 12+.
+
+The app isn't notarized, so macOS blocks it the first time you open it. To allow it, open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
 ## Build
 
 Requires macOS 12+ and the Xcode command line tools.
