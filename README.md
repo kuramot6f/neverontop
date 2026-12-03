@@ -26,3 +26,7 @@ open build/NeverOnTop.app
 ```
 
 `build.sh` compiles `Sources/main.swift`, wraps it in an `.app` bundle, and code-signs it. If you have an Apple Development or Developer ID certificate it uses that, so the Accessibility permission survives rebuilds. Otherwise it signs ad hoc, and you'll need to grant Accessibility again after each rebuild.
+
+## License
+
+[MIT](LICENSE)
