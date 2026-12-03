@@ -35,9 +35,9 @@ final class Settings {
         get { d.object(forKey: "enabled") as? Bool ?? true }
         set { d.set(newValue, forKey: "enabled") }
     }
-    var allowed: Set<String> {
-        get { Set(d.stringArray(forKey: "allowed") ?? []) }
-        set { d.set(Array(newValue).sorted(), forKey: "allowed") }
+    /// Cached in memory; checked for every floating window on every scan.
+    lazy var allowed: Set<String> = Set(d.stringArray(forKey: "allowed") ?? []) {
+        didSet { d.set(Array(allowed).sorted(), forKey: "allowed") }
     }
 }
 
@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var lastSeen: [pid_t: NSRunningApplication] = [:]
+    private var screensAsleep = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -54,68 +55,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         updateIcon()
 
-        timer = Timer.scheduledTimer(timeInterval: 0.75, target: self,
-                                     selector: #selector(tick), userInfo: nil, repeats: true)
-        // Re-check immediately whenever the user switches apps.
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(tick),
-            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        let nc = NSWorkspace.shared.notificationCenter
+        // Re-check right away when something visible changes.
+        for name in [NSWorkspace.didActivateApplicationNotification,
+                     NSWorkspace.activeSpaceDidChangeNotification] {
+            nc.addObserver(self, selector: #selector(refresh), name: name, object: nil)
+        }
+        // A launched or unhidden app usually shows its windows within a few seconds:
+        // scan rapidly for a while so they're caught almost as soon as they appear.
+        for name in [NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didUnhideApplicationNotification] {
+            nc.addObserver(self, selector: #selector(burst), name: name, object: nil)
+        }
+        nc.addObserver(self, selector: #selector(appTerminated(_:)),
+                       name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        // Nothing to do while the displays are off.
+        nc.addObserver(self, selector: #selector(screensSlept), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        nc.addObserver(self, selector: #selector(screensWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
+
+        tick()
+        schedule()
+    }
+
+    // MARK: Scheduling
+
+    private static let idleInterval: TimeInterval = 0.75
+    private static let burstInterval: TimeInterval = 0.1
+    private var burstUntil = Date.distantPast
+
+    /// Polls only while enabled and the displays are on; fast during a burst.
+    private func schedule() {
+        timer?.invalidate()
+        timer = nil
+        guard settings.enabled, !screensAsleep else { return }
+        let bursting = burstUntil > Date()
+        let interval = bursting ? Self.burstInterval : Self.idleInterval
+        let t = Timer(timeInterval: interval, target: self, selector: #selector(timerFired),
+                      userInfo: nil, repeats: true)
+        t.tolerance = interval * 0.2   // lets macOS batch wake-ups to save energy
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    @objc private func timerFired() {
+        tick()
+        if timer?.timeInterval == Self.burstInterval, burstUntil <= Date() { schedule() }
+    }
+
+    @objc private func refresh() {
+        if settings.enabled, !screensAsleep { tick() }
+    }
+
+    @objc private func burst() {
+        guard settings.enabled, !screensAsleep else { return }
+        burstUntil = Date().addingTimeInterval(4)
+        tick()
+        schedule()
+    }
+
+    @objc private func screensSlept() { screensAsleep = true; schedule() }
+    @objc private func screensWoke() { screensAsleep = false; tick(); schedule() }
+
+    @objc private func appTerminated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let pid = app.processIdentifier
+        apps[pid] = nil
+        lastSeen[pid] = nil
+        moved.removeAll { $0.pid == pid }
+    }
+
+    /// NSRunningApplication lookups per pid, reused across scans.
+    private var apps: [pid_t: NSRunningApplication] = [:]
+    private func runningApp(_ pid: pid_t) -> NSRunningApplication? {
+        if let a = apps[pid], !a.isTerminated { return a }
+        let a = NSRunningApplication(processIdentifier: pid)
+        apps[pid] = a
+        return a
     }
 
     // MARK: Detection
 
+    private let myPID = ProcessInfo.processInfo.processIdentifier
+
     private func floatingWindows() -> [FloatingWindow] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
-        let myPID = ProcessInfo.processInfo.processIdentifier
-        return list.compactMap { info in
-            guard let layer = info[kCGWindowLayer as String] as? Int,
-                  layer > 0, layer <= maxLayer, !ignoredLayers.contains(layer),
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
-                  let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.01,
-                  let bDict = info[kCGWindowBounds as String] as? NSDictionary,
+                                                    kCGNullWindowID) as NSArray? else { return [] }
+        let screens = screenRects()
+        var result: [FloatingWindow] = []
+        for case let info as NSDictionary in list {
+            guard let layer = info[kCGWindowLayer] as? Int else { continue }
+            // The list is ordered front to back, so the first normal window ends the floating ones.
+            if layer <= 0 { break }
+            guard layer <= maxLayer, !ignoredLayers.contains(layer),
+                  let pid = info[kCGWindowOwnerPID] as? pid_t, pid != myPID,
+                  let alpha = info[kCGWindowAlpha] as? Double, alpha > 0.01,
+                  let bDict = info[kCGWindowBounds] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: bDict),
                   bounds.width >= 20, bounds.height >= 20,
-                  isOnAnyScreen(bounds),
-                  let wid = info[kCGWindowNumber as String] as? CGWindowID
-            else { return nil }
-            return FloatingWindow(pid: pid, windowID: wid, bounds: bounds, layer: layer)
+                  screens.isEmpty || screens.contains(where: { $0.intersects(bounds) }),
+                  let wid = info[kCGWindowNumber] as? CGWindowID
+            else { continue }
+            result.append(FloatingWindow(pid: pid, windowID: wid, bounds: bounds, layer: layer))
         }
+        return result
     }
 
-    /// CG window bounds use top-left-origin global coordinates; convert NSScreen frames to match.
-    private func isOnAnyScreen(_ r: CGRect) -> Bool {
-        guard let mainHeight = NSScreen.screens.first?.frame.height else { return true }
-        return NSScreen.screens.contains { s in
+    /// Screen frames in CG's top-left-origin global coordinates.
+    private func screenRects() -> [CGRect] {
+        let screens = NSScreen.screens
+        guard let mainHeight = screens.first?.frame.height else { return [] }
+        return screens.map { s in
             let f = s.frame
-            let cg = CGRect(x: f.minX, y: mainHeight - f.maxY, width: f.width, height: f.height)
-            return cg.intersects(r)
+            return CGRect(x: f.minX, y: mainHeight - f.maxY, width: f.width, height: f.height)
         }
     }
 
-    private func isSuppressible(_ app: NSRunningApplication) -> Bool {
+    private func isSuppressible(_ app: NSRunningApplication, frontPID: pid_t?) -> Bool {
         guard app.activationPolicy != .prohibited else { return false }
         if let id = app.bundleIdentifier {
             if systemBundleIDs.contains(id) || settings.allowed.contains(id) { return false }
         }
-        return !app.isActive   // never fight the app the user is actually using
+        return app.processIdentifier != frontPID   // never fight the app the user is actually using
     }
 
     @objc private func tick() {
         let windows = floatingWindows()
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var seen: [pid_t: NSRunningApplication] = [:]
+        var targets: [FloatingWindow] = []
         for w in windows {
-            guard let app = NSRunningApplication(processIdentifier: w.pid) else { continue }
+            guard let app = runningApp(w.pid) else { continue }
             if let id = app.bundleIdentifier, systemBundleIDs.contains(id) { continue }
             seen[w.pid] = app
-            guard settings.enabled, isSuppressible(app) else { continue }
+            guard settings.enabled, isSuppressible(app, frontPID: frontPID) else { continue }
+            targets.append(w)
             suppress(w, app: app)
         }
         lastSeen = seen
-        let liveIDs = Set(windows.map(\.windowID))
-        resistant.formIntersection(liveIDs)
-        updateCovers(windows)
-        updateIcon()
+        resistant.formIntersection(windows.map(\.windowID))
+        updateCovers(targets)
     }
 
     // MARK: Cover boxes
@@ -126,13 +204,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateCovers(_ windows: [FloatingWindow]) {
         var keep = Set<CGWindowID>()
         for w in windows where resistant.contains(w.windowID) {
-            guard settings.enabled, let app = NSRunningApplication(processIdentifier: w.pid),
-                  isSuppressible(app) else { continue }
             keep.insert(w.windowID)
             let cover = covers[w.windowID] ?? makeCover()
             covers[w.windowID] = cover
-            cover.level = NSWindow.Level(rawValue: w.layer + 1)
-            cover.setFrame(cocoaFrame(w.bounds).insetBy(dx: -2, dy: -2), display: true)
+            let level = NSWindow.Level(rawValue: w.layer + 1)
+            if cover.level != level { cover.level = level }
+            let frame = cocoaFrame(w.bounds).insetBy(dx: -2, dy: -2)
+            if cover.frame != frame { cover.setFrame(frame, display: true) }
             if !cover.isVisible { cover.orderFrontRegardless() }
         }
         for (id, cover) in covers where !keep.contains(id) {
@@ -170,9 +248,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var moveTimes: [CGWindowID: [Date]] = [:]
     private var resistant: Set<CGWindowID> = []
 
+    /// Windows we couldn't suppress; retried once a second rather than on every scan, except
+    /// right after a launch, when apps often refuse until they've finished starting up.
+    private var failedAt: [CGWindowID: Date] = [:]
+
     private func suppress(_ w: FloatingWindow, app: NSRunningApplication) {
         if resistant.contains(w.windowID) { return }
+        if burstUntil < Date(), let t = failedAt[w.windowID], t.timeIntervalSinceNow > -1 { return }
         let recent = (moveTimes[w.windowID] ?? []).filter { $0.timeIntervalSinceNow > -15 }
+        moveTimes[w.windowID] = recent
         if recent.count >= 3 {
             resistant.insert(w.windowID)
             moved.removeAll { $0.pid == w.pid }
@@ -181,8 +265,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Accessory/agent apps (no Dock icon, e.g. meeting indicators) refuse hide(),
         // so moving the window off-screen is the fallback.
         let done = (!app.isHidden && app.hide()) || moveOffscreen(w)
-        if !done { requestAccessibilityOnce() }
-        if !done { diagnose(w, app: app) }
+        if done {
+            failedAt[w.windowID] = nil
+        } else {
+            if failedAt.count > 50 { failedAt.removeAll() }
+            failedAt[w.windowID] = Date()
+            requestAccessibilityOnce()
+            diagnose(w, app: app)
+        }
     }
 
     // MARK: Diagnostics (~/Library/Logs/NeverOnTop.log)
@@ -210,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let text = lines.joined(separator: "\n")
         guard lastDiagnosis[w.windowID] != text else { return }   // only log changes
+        if lastDiagnosis.count > 50 { lastDiagnosis.removeAll() }
         lastDiagnosis[w.windowID] = text
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/NeverOnTop.log")
@@ -267,6 +358,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let value = AXValueCreate(.cgPoint, &p),
               AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, value) == .success
         else { return false }
+        if moveTimes.count > 100 {   // forget windows that haven't been moved lately
+            moveTimes = moveTimes.filter { $0.value.last.map { $0.timeIntervalSinceNow > -15 } ?? false }
+        }
         moveTimes[w.windowID, default: []].append(Date())
         if !moved.contains(where: { CFEqual($0.win, win) }) {
             let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier
@@ -322,6 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if !settings.enabled { tick() }   // not polling while disabled; refresh the list now
 
         let toggle = item("Enabled", #selector(toggleEnabled))
         toggle.state = settings.enabled ? .on : .off
@@ -377,11 +472,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEnabled() {
         settings.enabled.toggle()
-        if !settings.enabled { restoreMoved() }
-        updateIcon(); tick()
+        if !settings.enabled { restoreMoved(); updateCovers([]) }
+        updateIcon(); tick(); schedule()
     }
     @objc private func openAccessibilitySettings() {
         askedForAccessibility = false
+        failedAt.removeAll()
         requestAccessibilityOnce()
         NSWorkspace.shared.open(URL(string:
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
