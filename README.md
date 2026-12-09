@@ -19,9 +19,7 @@ The app you're currently using is never touched, so a floating window stays usab
 
 ## Install
 
-Download `NeverOnTop.dmg` from [Releases](https://github.com/kuramot6f/neverontop/releases) and drag the app to Applications. Requires an Apple Silicon Mac with macOS 12+.
-
-The app isn't notarized, so macOS blocks it the first time you open it. To allow it, open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+Download `NeverOnTop.dmg` from [Releases](https://github.com/kuramot6f/neverontop/releases) and drag the app to Applications. The app is signed and notarized by Apple, so it opens without warnings. Requires an Apple Silicon Mac with macOS 12+.
 
 ## Build
 
@@ -33,6 +31,8 @@ open build/NeverOnTop.app
 ```
 
 `build.sh` compiles `Sources/main.swift`, wraps it in an `.app` bundle, and code-signs it. If you have an Apple Development or Developer ID certificate it uses that, so the Accessibility permission survives rebuilds. Otherwise it signs ad hoc, and you'll need to grant Accessibility again after each rebuild.
+
+To make a notarized `build/NeverOnTop.dmg` for a release, run `./release.sh`. It needs a Developer ID Application certificate and saved `notarytool` credentials; the top of the script explains the one-time setup.
 
 ## License
 

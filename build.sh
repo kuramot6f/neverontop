@@ -20,7 +20,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>NeverOnTop</string>
     <key>CFBundleIdentifier</key><string>local.neverontop</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleShortVersionString</key><string>1.2</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSUIElement</key><true/>
 </dict>
@@ -30,10 +30,13 @@ PLIST
 # Sign with a real certificate so the Accessibility grant survives rebuilds.
 # (Ad-hoc signatures are tied to the binary's hash, so macOS treats every build
 # as a new app and the permission silently stops applying.)
-IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning \
-    | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')}"
+# Developer ID is preferred: it's the only kind Apple will notarize (see release.sh).
+IDENTITIES="$(security find-identity -v -p codesigning)"
+IDENTITY="${SIGN_IDENTITY:-$(awk -F'"' '/Developer ID Application/ {print $2; exit}' <<<"$IDENTITIES")}"
+IDENTITY="${IDENTITY:-$(awk -F'"' '/Apple Development/ {print $2; exit}' <<<"$IDENTITIES")}"
 if [ -n "$IDENTITY" ]; then
-    codesign --force --options runtime --sign "$IDENTITY" "$APP"
+    echo "Signing with: $IDENTITY"
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 else
     echo "warning: no signing certificate found; using ad-hoc signing." >&2
     echo "         You'll need to re-grant Accessibility after every rebuild." >&2
