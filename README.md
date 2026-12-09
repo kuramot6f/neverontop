@@ -13,7 +13,8 @@ The app you're currently using is never touched, so a floating window stays usab
 ## Menu
 
 - **Enabled**: turn suppression on or off.
-- **Allow to float**: a checklist of floating apps. Tick an app to let its windows float.
+- **Allow to float**: a checklist of floating apps. Tick an app to let its windows float. Siri is ticked by default.
+- **Launch at Login**: start NeverOnTop automatically when you log in (macOS 13+).
 - **Grant Accessibility…**: shown only if the permission is missing. Accessibility is needed to move windows of apps that refuse to hide.
 
 ## Install

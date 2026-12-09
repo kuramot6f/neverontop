@@ -8,7 +8,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 
 swiftc -O -swift-version 5 \
-    -framework AppKit -framework ApplicationServices \
+    -framework AppKit -framework ApplicationServices -framework ServiceManagement \
     Sources/main.swift -o "$APP/Contents/MacOS/NeverOnTop"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'

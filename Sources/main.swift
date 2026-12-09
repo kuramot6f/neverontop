@@ -6,6 +6,7 @@
 
 import AppKit
 import ApplicationServices
+import ServiceManagement
 
 // Window levels we never touch: Dock (20), main menu (24), status bar items (25),
 // pop-up menus (101), overlays (102), tooltips (200), drag images (500).
@@ -39,6 +40,19 @@ final class Settings {
     lazy var allowed: Set<String> = Set(d.stringArray(forKey: "allowed") ?? []) {
         didSet { d.set(Array(allowed).sorted(), forKey: "allowed") }
     }
+
+    /// Apps ticked in "Allow to float" out of the box: Siri and the newer Siri AI app.
+    private static let defaultAllowed = ["com.apple.Siri", "com.apple.campo"]
+
+    /// Adds the default-allowed apps once (also for existing installs), so unticking one sticks.
+    func seedDefaultAllowed() {
+        guard !d.bool(forKey: "seededDefaultAllowed") else { return }
+        d.set(true, forKey: "seededDefaultAllowed")
+        let installed = Self.defaultAllowed.filter {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }
+        allowed.formUnion(installed)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -49,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var screensAsleep = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        settings.seedDefaultAllowed()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
         menu.delegate = self
@@ -449,6 +464,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        if #available(macOS 13.0, *) {
+            let login = item("Launch at Login", #selector(toggleLaunchAtLogin))
+            switch SMAppService.mainApp.status {
+            case .enabled: login.state = .on
+            case .requiresApproval: login.state = .mixed   // registered, awaiting approval in Settings
+            default: login.state = .off
+            }
+            menu.addItem(login)
+        }
         menu.addItem(withTitle: "Quit NeverOnTop", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
 
@@ -481,6 +505,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         requestAccessibilityOnce()
         NSWorkspace.shared.open(URL(string:
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+    @available(macOS 13.0, *)
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        if service.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+        do {
+            if service.status == .notRegistered || service.status == .notFound {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            NSLog("NeverOnTop: launch-at-login change failed: \(error)")
+        }
+        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
     }
     @objc private func toggleAllowed(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
